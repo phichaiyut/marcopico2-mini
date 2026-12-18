@@ -922,8 +922,18 @@ def build_app(start_hotkeys=True):
             style.configure('Status.TLabel', font=('Segoe UI', 10))
             style.configure('Preview.TLabel', font=CODE_FONT)
 
-            outer = ttk.Frame(root, padding=6)
-            outer.pack(fill='both', expand=True)
+            # ---- พื้นที่เลื่อนขึ้น-ลงได้: จอเตี้ย/เต็มจอแล้วเนื้อหายาวกว่าจอ ก็ยังเลื่อนลงไปถึงปุ่มล่างสุด ----
+            self.scroll_canvas = tk.Canvas(root, highlightthickness=0, bd=0, yscrollincrement=20,
+                                           background=style.lookup('TFrame', 'background') or None)
+            self.vbar = ttk.Scrollbar(root, orient='vertical', command=self.scroll_canvas.yview)
+            self.scroll_canvas.configure(yscrollcommand=self.vbar.set)
+            self.scroll_canvas.pack(side='left', fill='both', expand=True)
+            outer = ttk.Frame(self.scroll_canvas, padding=6)
+            self.content = outer
+            self._content_id = self.scroll_canvas.create_window(0, 0, window=outer, anchor='nw')
+            outer.bind('<Configure>', self._on_content_resize)
+            self.scroll_canvas.bind('<Configure>', self._on_view_resize)
+            root.bind_all('<MouseWheel>', self._on_mousewheel, add='+')
 
             # ---- แถวบน: สถานะ ----
             top = ttk.Frame(outer)
@@ -1037,13 +1047,60 @@ def build_app(start_hotkeys=True):
             self.compact_parts = [self.nb]
 
             sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            self._max_view_h = max(sh - 90, 200)    # เผื่อ Taskbar + ขอบบน
             root.update_idletasks()
-            if root.winfo_reqheight() > sh - 80:     # จอเตี้ย (1366x768 / สเกล 150%) -> เริ่มแบบย่อ
+            if outer.winfo_reqheight() > sh - 80:    # จอเตี้ย (1366x768 / สเกล 150%) -> เริ่มแบบย่อ
                 self.v_compact.set(True)
                 self._toggle_compact()
                 root.update_idletasks()
+            self._fit_view_size()
+            root.update_idletasks()
             w = max(root.winfo_reqwidth(), 400)
             root.geometry(f'+{max(sw - w - 20, 0)}+10')
+
+        # ------------------------------------------------------ เลื่อนขึ้น-ลง
+        def _fit_view_size(self):
+            """ขนาดที่ขอ = ขนาดเนื้อหา แต่สูงไม่เกินจอ (ส่วนที่เกินใช้แถบเลื่อน/ลูกกลิ้งเมาส์)
+            ถ้าผู้ใช้ขยาย/ย่อ/เต็มจอเอง Tk จะใช้ขนาดหน้าต่างนั้นแทน"""
+            self.scroll_canvas.configure(width=self.content.winfo_reqwidth(),
+                                         height=min(self.content.winfo_reqheight(), self._max_view_h))
+
+        def _on_content_resize(self, event=None):
+            self.scroll_canvas.configure(scrollregion=(0, 0, self.content.winfo_reqwidth(),
+                                                       self.content.winfo_reqheight()))
+            if hasattr(self, '_max_view_h'):
+                self._fit_view_size()
+            self._update_scrollbar()
+
+        def _on_view_resize(self, event):
+            # เนื้อหากว้างเต็มช่อง (เต็มจอแล้วไม่เหลือแถบว่างขวา) แต่ไม่แคบกว่าที่ต้องใช้
+            self.scroll_canvas.itemconfigure(self._content_id,
+                                             width=max(event.width, self.content.winfo_reqwidth()))
+            self._update_scrollbar()
+
+        def _scroll_needed(self):
+            return self.content.winfo_reqheight() > self.scroll_canvas.winfo_height() + 1
+
+        def _update_scrollbar(self):
+            if self._scroll_needed():
+                if not self.vbar.winfo_ismapped():
+                    self.vbar.pack(side='right', fill='y', before=self.scroll_canvas)
+            else:
+                if self.vbar.winfo_ismapped():
+                    self.vbar.pack_forget()
+                self.scroll_canvas.yview_moveto(0)
+
+        def _on_mousewheel(self, event):
+            try:
+                cls = event.widget.winfo_class()
+                if event.widget.winfo_toplevel() is not self.root:
+                    return            # เช่นรายการ drop-down ของ Combobox
+            except (tk.TclError, AttributeError):
+                return
+            if cls in ('TSpinbox', 'TCombobox', 'Spinbox'):
+                return                # ลูกกลิ้งบนช่องตัวเลข = ปรับค่า ไม่เลื่อนหน้าต่าง
+            if self._scroll_needed():
+                self.scroll_canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), 'units')
 
         # ------------------------------------------------------ ไม่แย่งโฟกัสจาก IDE
         def _setup_no_activate(self):
