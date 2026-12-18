@@ -61,7 +61,7 @@ RESTORE_CLIPBOARD = True  # คืนค่า Clipboard เดิมหลั�
 
 # ---- จังหวะเวลา (วินาที) ปรับเพิ่มถ้าเครื่องช้าแล้วพิมพ์ไม่ครบ ----
 MODIFIER_RELEASE_TIMEOUT = 10.0 # รอให้ปล่อย Ctrl/Alt/Shift ก่อนพิมพ์ (กดค้างแล้วรัวหลายคำสั่งได้)
-FOCUS_DELAY = 0.12              # รอหลังสลับกลับไปหน้าต่าง IDE (กรณีกดปุ่มบนจอ)
+FOCUS_DELAY = 0.25              # รอหลังสลับกลับไปหน้าต่าง IDE (กรณีหน้าต่างโพยถูกเลือกอยู่ เช่นเพิ่งพิมพ์ค่าในช่อง)
 KEY_GAP = 0.02                  # เว้นระหว่างปุ่ม
 PASTE_SETTLE = 0.06             # รอหลัง Ctrl+V ก่อนกด Enter
 CLIPBOARD_RESTORE_DELAY = 0.30  # รอก่อนคืนค่า Clipboard
@@ -69,6 +69,8 @@ CLIPBOARD_RESTORE_DELAY = 0.30  # รอก่อนคืนค่า Clipboard
 # ---- หน้าต่าง ----
 WINDOW_ALPHA = 1.0        # 0.85 - 1.0 (โปร่งใส)
 ALWAYS_ON_TOP = True
+NO_ACTIVATE = True        # คลิกปุ่มบนหน้าต่างโพยแล้ว "ไม่แย่งโฟกัส" จาก IDE -> คลิกครั้งเดียวพิมพ์ลง IDE ทันที
+                          # (คลิกช่องตัวเลข speed/cm/... จะเลือกหน้าต่างโพยให้เองเพื่อพิมพ์ค่าได้)
 CODE_FONT = ('Consolas', 10)
 UI_FONT = ('Segoe UI', 9)
 STATUS_FONT = ('Segoe UI', 10)
@@ -485,6 +487,25 @@ if IS_WINDOWS:
     kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     kernel32.GetConsoleWindow.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [('cbSize', wintypes.DWORD), ('flags', wintypes.DWORD),
+                    ('hwndActive', wintypes.HWND), ('hwndFocus', wintypes.HWND),
+                    ('hwndCapture', wintypes.HWND), ('hwndMenuOwner', wintypes.HWND),
+                    ('hwndMoveSize', wintypes.HWND), ('hwndCaret', wintypes.HWND),
+                    ('rcCaret', wintypes.RECT)]
+
+    user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+    user32.GetGUIThreadInfo.restype = wintypes.BOOL
+
+GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_APPWINDOW = -20, 0x08000000, 0x00040000
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x10, 0x20
 
 WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x1, 0x2
@@ -593,6 +614,30 @@ def focus_window(hwnd):
             return True
         time.sleep(0.01)
     return False
+
+
+def wait_keyboard_focus(hwnd, timeout=0.5):
+    """หลังสลับหน้าต่าง: รอจน thread ของหน้าต่างนั้นมีช่องที่รับคีย์บอร์ดจริง (hwndFocus)
+    Arduino IDE 2 (Electron) คืนโฟกัสให้ตัวแก้โค้ดช้ากว่าการสลับหน้าต่าง ถ้ากด Ctrl+V เร็วไปจะหาย"""
+    tid = user32.GetWindowThreadProcessId(hwnd, None)
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(GUITHREADINFO)
+    end = time.time() + timeout
+    while time.time() < end:
+        if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(info)) and info.hwndFocus:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def set_no_activate(hwnd, on=True):
+    """WS_EX_NOACTIVATE: คลิกหน้าต่างนี้แล้ว Windows ไม่ย้ายโฟกัสมาที่มัน (IDE ยังรับคีย์บอร์ดอยู่)
+    WS_EX_APPWINDOW: ให้ยังมีปุ่มบน Taskbar"""
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    style = (style | WS_EX_NOACTIVATE | WS_EX_APPWINDOW) if on else (style & ~WS_EX_NOACTIVATE)
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+    user32.SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
 
 
 # ---- Clipboard: ใช้ pyperclip ถ้ามี ไม่มีก็ใช้ Win32 API ตรง ----
@@ -717,6 +762,7 @@ class Typer(threading.Thread):
                     self.status('สลับไปหน้าต่าง IDE ไม่ทัน — กดปุ่มอีกครั้ง', ok=False)
                     return
                 time.sleep(FOCUS_DELAY)
+            wait_keyboard_focus(target)
 
         if opts['end']:
             tap(VK_END)
@@ -846,6 +892,7 @@ def build_app(start_hotkeys=True):
             self._hover_job = None      # after() id ของพรีวิวตอนชี้ปุ่ม (debounce)
 
             self._build_ui()
+            self._setup_no_activate()
             self.v_act.trace_add('write', lambda *a: self._on_act_change())
             self.v_alias.trace_add('write', lambda *a: self._refresh_button_labels())
             # Live Preview อัปเดตทันทีเมื่อเปลี่ยนค่าใดก็ได้
@@ -997,6 +1044,37 @@ def build_app(start_hotkeys=True):
                 root.update_idletasks()
             w = max(root.winfo_reqwidth(), 400)
             root.geometry(f'+{max(sw - w - 20, 0)}+10')
+
+        # ------------------------------------------------------ ไม่แย่งโฟกัสจาก IDE
+        def _setup_no_activate(self):
+            """เดิม: คลิกปุ่มตอน IDE อยู่ด้านหน้า -> Windows ย้ายโฟกัสมาหน้าต่างโพยก่อน คลิกแรกหาย
+            ต้องคลิกซ้ำถึงจะพิมพ์ลง IDE  ตอนนี้: หน้าต่างโพยเป็น WS_EX_NOACTIVATE คลิกปุ่มแล้ว IDE ยังถือโฟกัส
+            คำสั่งจึงวางลง IDE ได้ตั้งแต่คลิกแรก (เหมือนกดคีย์ลัด)
+            ช่องที่ต้องพิมพ์ค่า (Spinbox/Combobox/Entry) ต้องการคีย์บอร์ด -> คลิกแล้วเลือกหน้าต่างโพยให้เอง"""
+            if not (IS_WINDOWS and NO_ACTIVATE):
+                return
+            self.root.update_idletasks()
+            try:
+                self._frame_hwnd = int(self.root.wm_frame(), 16)
+                set_no_activate(self._frame_hwnd, True)
+            except Exception as exc:   # ไม่ให้โปรแกรมล้มเพราะตั้ง style ไม่ได้ — กลับไปใช้วิธีสลับหน้าต่างแบบเดิม
+                self._frame_hwnd = None
+                print(f'[!] ตั้งโหมดไม่แย่งโฟกัสไม่ได้: {exc}')
+                return
+            if not getattr(self, '_grab_bound', False):
+                self._grab_bound = True
+                for cls in ('TSpinbox', 'TCombobox', 'TEntry', 'Entry', 'Spinbox'):
+                    self.root.bind_class(cls, '<ButtonPress-1>', self._grab_keyboard, add='+')
+
+        def _grab_keyboard(self, event):
+            """คลิกช่องพิมพ์ค่า: ดึงหน้าต่างโพยมาด้านหน้าเพื่อรับคีย์บอร์ด (เฉพาะตอนนั้น)"""
+            hwnd = getattr(self, '_frame_hwnd', None)
+            if hwnd and user32.GetForegroundWindow() != hwnd:
+                user32.SetForegroundWindow(hwnd)
+                try:
+                    event.widget.focus_force()
+                except tk.TclError:
+                    pass
 
         def _build_cmd_tab(self, frame, cats):
             row = 0
@@ -1281,6 +1359,8 @@ def build_app(start_hotkeys=True):
                 if self.root.state() == 'withdrawn':
                     self.root.deiconify()
                     self.root.attributes('-topmost', self.v_top.get())
+                    if getattr(self, '_frame_hwnd', None):   # กันกรณี Tk สร้างกรอบหน้าต่างใหม่
+                        self._setup_no_activate()
                 else:
                     self.root.withdraw()
                 return
